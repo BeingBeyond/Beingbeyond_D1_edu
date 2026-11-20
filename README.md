@@ -173,8 +173,10 @@ python examples/device_detection.py --roles exo glove
 ```
 
 `--check` never configures the CAN link: it must already be UP at 1 Mbps.
-Motion examples using CAN also check the configured hand's reply before controller
-initialization, so bring up the confirmed interface before starting them.
+Motion examples using CAN automatically configure a DOWN interface at the requested
+bitrate (1 Mbps by default) with `restart-ms 100`, then verify the configured hand's
+reply before controller initialization. This may prompt for sudo authentication.
+An already UP interface is not reconfigured; bitrate mismatches and BUS-OFF are reported.
 `D1Robot` and examples 8/10 additionally check camera capture before creating
 controllers. Automatic CAN/camera selection alone uses hardware metadata;
 `--check` additionally verifies an actual CAN reply and camera capture.
@@ -266,8 +268,8 @@ newgrp dialout
 
 ### 4.3 Bring Up CAN for DexHand
 
-The SDK tries to bring `can0` up automatically, but manual setup is useful
-for troubleshooting:
+The motion examples and SDK try to bring the selected CAN interface up automatically.
+Manual setup is useful for troubleshooting:
 
 ```bash
 sudo ip link set can0 down
