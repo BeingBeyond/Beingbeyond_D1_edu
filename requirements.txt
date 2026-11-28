@@ -4,7 +4,7 @@
 numpy>=1.23,<2.0
 pyserial>=3.5,<4
 python-can>=4.3,<5
-pin>=2.6,<3.0
+pin>=2.7,<3.0
 cvxpy>=1.4,<1.7
 matplotlib>=3.7,<3.10
 
@@ -18,3 +18,13 @@ build>=1.2
 opencv-python>=4.8,<5
 mediapipe==0.10.10
 meshcat>=0.3,<1
+
+# Bundled dex-retargeting (examples 9 and 10).
+anytree
+trimesh
+lxml
+six
+PyYAML
+pytransform3d
+nlopt
+torch>=2

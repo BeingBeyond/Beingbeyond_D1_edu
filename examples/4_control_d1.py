@@ -15,7 +15,7 @@ Use this example as a high-level integration demo to:
   - Inspect the robot behavior from the camera's point of view
   - Use as a starting point for teleoperation or task-level applications.
 """
-from diagnostics import target_warning, install_error_hook, report_error
+from d1_example_errors import install_error_hook, report_error, target_warning
 
 if __name__ == "__main__":
     install_error_hook()

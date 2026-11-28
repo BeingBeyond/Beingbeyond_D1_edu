@@ -105,15 +105,10 @@ python -c "from isaacgym import gymapi; print('Isaac Gym OK')"
 ### 2.5 Optional Hand Retargeting Setup
 
 Camera-based hand retargeting examples, such as
-`9_rock_paper_scissors_sim.py` and `10_rock_paper_scissors_real.py`, also
-require the bundled `dex_retargeting` package and MediaPipe. Use
-`mediapipe==0.10.10`; newer MediaPipe releases can change hand-landmark
-behavior and may affect gesture classification.
-
-```bash
-pip install -e lib/dex-retargeting
-pip install mediapipe==0.10.10
-```
+`9_rock_paper_scissors_sim.py` and `10_rock_paper_scissors_real.py`, use the bundled dex-retargeting source directly. Its URDF parser uses
+`anytree` for the link tree and `trimesh` for mesh geometry. The runtime
+dependencies and MediaPipe version are included in `requirements.txt`,
+which is also installed by `environment.yml`.
 
 ---
 
