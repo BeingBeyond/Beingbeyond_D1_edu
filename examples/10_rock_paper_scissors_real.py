@@ -44,7 +44,7 @@ from device_detection import resolve_devices, device_operation
 
 
 from rps_common import (
-    FINGER_ORDER, SingleHandDetector, StableGesture, StereoCfg, draw_overlay,
+    FINGER_ORDER, RpsHandDetector, StableGesture, StereoCfg, draw_overlay,
     finger_bend_scores, infer_finger_indices, init_right_hand_retargeting,
     retarget_joint_pos, winning_gesture,
 )
@@ -90,7 +90,7 @@ class RpsCfg:
     middle_threshold: float = 0.45
     ring_threshold: float = 0.35
     pinky_threshold: float = 0.30
-    stable_frames: int = 3
+    stable_frames: int = 2
     unknown_reset_frames: int = 2
 
     @property
@@ -389,9 +389,10 @@ class RpsMotionWorker:
         self.clock = clock
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._changed = threading.Event()
         self._requested = None
+        self._last_gesture = object()
         self._error = None
-        self._last_gesture = None
         self._inactive_since = clock()
         self._thread = threading.Thread(target=self._run, name="rps-motion")
 
@@ -403,7 +404,9 @@ class RpsMotionWorker:
             raise ValueError("Unknown robot gesture: {}".format(gesture))
         self.raise_if_failed()
         with self._lock:
-            self._requested = gesture
+            if gesture != self._requested:
+                self._requested = gesture
+                self._changed.set()
 
     def raise_if_failed(self):
         with self._lock:
@@ -413,6 +416,7 @@ class RpsMotionWorker:
 
     def close(self):
         self._stop.set()
+        self._changed.set()
         if self._thread.ident is not None:
             # Never close controllers while the worker may still be using them.
             self._thread.join()
@@ -420,28 +424,35 @@ class RpsMotionWorker:
     def _update(self):
         with self._lock:
             gesture = self._requested
+            self._changed.clear()
         now = self.clock()
         if gesture is not None:
             self._inactive_since = now
             self.idle_motion.reset()
             if gesture != self._last_gesture:
+                self._last_gesture = gesture
                 apply_rps_head_arm_posture(
                     self.head_arm, gesture, self.postures, self.arm_cfg,
                     arm_dev=self.devices["head_arm"],
                 )
-                if self._stop.is_set():
+                if self._stop.is_set() or self._changed.is_set():
                     return
                 apply_real_hand_gesture_sequence(
                     self.hand, self.gestures[gesture],
-                    can_iface=self.devices["can_iface"], stop_event=self._stop,
+                    can_iface=self.devices["can_iface"], stop_event=self._changed,
                 )
-                self._last_gesture = gesture
+                if not self._changed.is_set():
+                    self._last_gesture = gesture
                 self._inactive_since = self.clock()
-        else:
+        elif self._last_gesture is not None:
+            apply_posture(
+                self.head_arm, self.hand,
+                head_deg=(0.0, -35.0),
+                arm_deg=(-15.0, -50.0, 50.0, 90.0, 70.0, 10.0),
+                hand_q_norm=(0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
+                devices=self.devices,
+            )
             self._last_gesture = None
-            if (self.idle_motion.cfg.enabled
-                    and now - self._inactive_since >= self.idle_motion.cfg.trigger_after_s):
-                self.idle_motion.update(self.head_arm, self.hand, now)
 
     def _run(self):
         try:
@@ -491,7 +502,7 @@ def main() -> None:
     print("\033[91mKeep the physical emergency stop button within reach.\033[0m\n")
 
     retargeting = init_right_hand_retargeting()
-    detector = SingleHandDetector(hand_type="Right", selfie=False)
+    detector = RpsHandDetector()
     finger_indices = infer_finger_indices(retargeting.joint_names)
     robot_gestures = build_real_hand_gesture_sequences(hand_cfg)
     rps_head_arm_postures = build_rps_head_arm_postures()
@@ -566,18 +577,18 @@ def main() -> None:
                     break
 
                 rgb = cv2.cvtColor(bgr_view, cv2.COLOR_BGR2RGB)
-                _, joint_pos, _, _ = detector.detect(rgb)
+                raw, status = detector.detect(rgb, bgr_view)
 
                 previous = stable.last_stable
-                raw = "unknown"
                 scores = None
-                if joint_pos is not None:
-                    qpos = retarget_joint_pos(retargeting, joint_pos)
-                    scores = finger_bend_scores(qpos, finger_indices)
-                    raw = classify_rps(scores, rps_cfg.thresholds)
-
-                human_stable = stable.update(raw, rps_cfg.stable_frames, rps_cfg.unknown_reset_frames)
-                robot_gesture = winning_gesture(human_stable) if joint_pos is not None else None
+                if status != "Right hand detected":
+                    stable = StableGesture()
+                    human_stable = "unknown"
+                else:
+                    if raw == "unknown":
+                        status = "Hold a clear gesture"
+                    human_stable = stable.update(raw, rps_cfg.stable_frames, rps_cfg.unknown_reset_frames)
+                robot_gesture = winning_gesture(human_stable) if raw == human_stable else None
                 if human_stable != previous:
                     print(f"Human: {human_stable} | D1: {robot_gesture or '-'}")
                 motion_worker.request(robot_gesture)
@@ -590,6 +601,7 @@ def main() -> None:
                     robot=robot_gesture,
                     scores=scores if rps_cfg.show_scores else None,
                     thresholds=rps_cfg.thresholds,
+                    status=status, raw=raw,
                 )
                 with device_operation("display", "OpenCV", "visualization"):
                     cv2.imshow(window_name, overlay)
@@ -604,6 +616,7 @@ def main() -> None:
         if motion_worker is not None:
             motion_worker.close()
         try:
+            detector.close()
             cv2.destroyAllWindows()
         except Exception:
             pass

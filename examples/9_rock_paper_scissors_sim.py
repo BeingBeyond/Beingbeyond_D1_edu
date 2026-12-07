@@ -39,7 +39,7 @@ from beingbeyond_d1_edu_sdk.urdf_path import get_default_urdf_path
 
 from vision import StereoRGBCamera
 from rps_common import (
-    FINGER_ORDER, SingleHandDetector, StableGesture, StereoCfg, draw_overlay,
+    FINGER_ORDER, RpsHandDetector, StableGesture, StereoCfg, draw_overlay,
     finger_bend_scores, infer_finger_indices, init_right_hand_retargeting,
     retarget_joint_pos, winning_gesture,
 )
@@ -94,14 +94,7 @@ class CameraCfg:
 @dataclass(frozen=True)
 class HeadArmCfg:
     q_init_deg: Tuple[float, ...] = (
-        0.0,
-        0.0,
-        0.0,
-        -60.0,
-        60.0,
-        0.0,
-        0.0,
-        0.0,
+        0.0, -35.0, -15.0, -50.0, 50.0, 90.0, 70.0, 10.0,
     )
 
 
@@ -120,7 +113,7 @@ class RpsCfg:
     thumb_yaw_delay_s: float = 0.1
     thumb_pitch_delay_s: float = 1.0
     non_thumb_delay_s: float = 0.5
-    stable_frames: int = 5
+    stable_frames: int = 2
     unknown_reset_frames: int = 3
 
     @property
@@ -323,6 +316,7 @@ def build_robot_gesture_sequences(
         return qpos
 
     return {
+        "idle": ((make_qpos(("index", "middle", "ring", "pinky")), 0.0),),
         "paper": ((make_qpos(()), 0.0),),
         "rock": (
             (make_qpos(("index", "middle", "ring", "pinky")), cfg.non_thumb_delay_s),
@@ -376,7 +370,7 @@ def main() -> None:
     set_viewer_camera(gym, viewer, cam_cfg)
 
     retargeting = init_right_hand_retargeting()
-    detector = SingleHandDetector(hand_type="Right", selfie=False)
+    detector = RpsHandDetector()
 
     gym_joint_names = gym.get_actor_dof_names(env, actor)
     apply_initial_head_arm_pose(
@@ -410,6 +404,7 @@ def main() -> None:
     next_step_at = 0.0
     stable = StableGesture()
     last_robot_gesture = None
+    apply_robot_qpos(gym, env, actor, current_targets, qpos_map, robot_gestures["idle"][0][0])
 
     print("Starting D1 rock-paper-scissors. Press q in the OpenCV window to exit.")
     try:
@@ -436,25 +431,35 @@ def main() -> None:
                     break
 
                 rgb = cv2.cvtColor(bgr_view, cv2.COLOR_BGR2RGB)
-                _, joint_pos, _, _ = detector.detect(rgb)
+                raw, status = detector.detect(rgb, bgr_view)
 
-                human_stable = stable.last_stable
-                robot_gesture = last_robot_gesture
-
+                previous = stable.last_stable
                 scores = None
-                if joint_pos is not None:
-                    human_qpos = retarget_joint_pos(retargeting, joint_pos)
-                    scores = finger_bend_scores(human_qpos, finger_indices)
-                    human_raw = classify_rps(scores, rps_cfg.thresholds)
-                    previous = human_stable
-                    human_stable = stable.update(human_raw, rps_cfg.stable_frames, rps_cfg.unknown_reset_frames)
-                    robot_gesture = winning_gesture(human_stable)
+                if status != "Right hand detected":
+                    stable = StableGesture()
+                    human_stable = "unknown"
+                    robot_gesture = None
+                    last_robot_gesture = None
+                    pending_steps = iter(())
+                else:
+                    if raw == "unknown":
+                        status = "Hold a clear gesture"
+                    human_stable = stable.update(raw, rps_cfg.stable_frames, rps_cfg.unknown_reset_frames)
+                    robot_gesture = winning_gesture(human_stable) if raw == human_stable else None
                     if human_stable != previous:
                         print(f"Human: {human_stable} | D1: {robot_gesture or '-'}")
+                    if robot_gesture is None:
+                        pending_steps = iter(())
                     if robot_gesture is not None and robot_gesture != last_robot_gesture:
                         pending_steps = iter(robot_gestures[robot_gesture])
                         next_step_at = 0.0
                     last_robot_gesture = robot_gesture
+
+                if robot_gesture is None:
+                    pending_steps = iter(())
+                    if last_robot_gesture is not None:
+                        last_robot_gesture = None
+                    apply_robot_qpos(gym, env, actor, current_targets, qpos_map, robot_gestures["idle"][0][0])
 
                 if now >= next_step_at:
                     step = next(pending_steps, None)
@@ -471,6 +476,7 @@ def main() -> None:
                     robot=robot_gesture,
                     scores=scores if rps_cfg.show_scores else None,
                     thresholds=rps_cfg.thresholds,
+                    status=status, raw=raw,
                 )
                 with device_operation("display", "OpenCV", "visualization"):
                     cv2.imshow(window_name, overlay)
@@ -485,6 +491,7 @@ def main() -> None:
                 gym.sync_frame_time(sim)
 
     finally:
+        detector.close()
         cv2.destroyAllWindows()
         gym.destroy_viewer(viewer)
         gym.destroy_sim(sim)
