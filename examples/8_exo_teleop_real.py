@@ -166,6 +166,8 @@ class TeleopRealCfg:
 
     robot_arm_dev: str = "auto"
     robot_arm_baud: int = 1_000_000
+    head_arm_speed_deg_s: List[float] = field(default_factory=lambda: [120.0] * 8)
+    head_arm_accel_deg_s2: List[float] = field(default_factory=lambda: [60.0] * 8)
     robot_hand_type: str = "right"
     robot_hand_can: str = "auto"
     robot_hand_baud: int = 1_000_000
@@ -264,6 +266,9 @@ class TeleopReal:
             enable_vision=self.cfg.enable_camera,
         )
         self.robot.__enter__()
+        print(f"[Profile] Head/arm speed (deg/s): {self.cfg.head_arm_speed_deg_s}; acceleration (deg/s²): {self.cfg.head_arm_accel_deg_s2}")
+        with device_operation("head_arm", self.robot.devices["head_arm"], "set_profile"):
+            self.robot.head_arm.set_profile(deg_list_to_rad(self.cfg.head_arm_speed_deg_s), deg_list_to_rad(self.cfg.head_arm_accel_deg_s2))
         with device_operation('hand CAN', self.robot.devices["can_iface"], 'set_speed'):
             self.robot.hand.set_speed(speed=list(self.cfg.hand_speed))
 

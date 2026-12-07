@@ -112,89 +112,23 @@ which is also installed by `environment.yml`.
 
 ---
 
-## 3. Device Defaults
+## 3. Connecting Devices
 
-All hardware examples default to `auto`. Discovery does not depend on port
-numbers, insertion order, or a particular unit's USB serial number.
+Hardware examples automatically detect the devices they use. Connect the
+robot and camera before starting, and close other programs using those devices.
+If detection fails or finds multiple devices, check the connections and follow
+the message shown. Explicit device paths can also be supplied where supported.
 
-| Device | Default |
-| --- | --- |
-| Head + arm controller | `auto`: USB `1a86:55d3`, then read and validate all 8 joint communication IDs at 1 Mbps |
-| DexHand CAN interface | `auto`: enumerate the USB `0c72:000c` SocketCAN adapter |
-| USB stereo RGB camera | `auto`: select USB `15aa:1955`, video index 0 |
-| Arm exoskeleton | `auto`: USB `1a86:7523`, then validate position responses for configured joint communication IDs |
-| Glove | `auto`: USB `1a86:55d3`, then receive 3 consecutive valid six-channel `ANGLES:` frames |
-
-Head/arm and glove use the same USB model, so their roles are determined by
-protocol responses, not by ACM numbers. Head/arm detection checks reply IDs,
-lengths and checksums. Exoskeleton detection checks each reply's ID and position
-range. Discovery sends only read queries; it does not enable torque, release
-torque, move joints, calibrate, or instantiate SDK controllers. Opening a serial
-port can still reset some boards; probes set DTR/RTS inactive before opening.
-
-Examples 7 and 8 resolve their complete device configuration before calibration
-or control. Other examples detect only the devices they use; example 0 is pure
-simulation. Startup prints each selected role and device. Detection is performed
-again on each startup, with no saved serial-number binding or stale port cache.
-
-Stop other programs using the devices before starting an example or active
-diagnostics. A busy/inaccessible candidate, missing protocol response, or multiple
-verified candidates causes an error instead of selecting the first port. Legacy
-process detection via `/proc` is best-effort and subject to OS permissions;
-exclusive probe locks also prevent cooperating probes from sharing a serial port.
-If another device takes `ACM0`, detection can select the D1 at a different number;
-it cannot free a D1 port held by another program. The current automatic USB filters
-support the models in the table; other adapters require an explicit override or
-an extension of `SERIAL_USB_IDS` / `CAN_USB_IDS` / `CAMERA_USB_IDS` in
-`examples/device_detection.py`.
-
-For one matching device of each role, run example 8 as usual:
+To list or check connected devices:
 
 ```bash
-python examples/8_exo_teleop_real.py
-```
-
-To test discovery without initializing robot controllers:
-
-```bash
-# Passive serial inventory: does not open devices.
 python examples/device_detection.py --list
-
-# Serial read probes, fresh right-hand CAN status, and one stereo camera frame.
 python examples/device_detection.py --check
-
-# Check only the external inputs used by example 7.
-python examples/device_detection.py --roles exo glove
 ```
 
-`--check` never configures the CAN link: it must already be UP at 1 Mbps.
-Motion examples using CAN automatically configure a DOWN interface at the requested
-bitrate (1 Mbps by default) with `restart-ms 100`, then verify the configured hand's
-reply before controller initialization. This may prompt for sudo authentication.
-An already UP interface is not reconfigured; bitrate mismatches and BUS-OFF are reported.
-`D1Robot` and examples 8/10 additionally check camera capture before creating
-controllers. Automatic CAN/camera selection alone uses hardware metadata;
-`--check` additionally verifies an actual CAN reply and camera capture.
-Use `--hand-type left` to diagnose the left hand. Two indistinguishable adapters
-or cameras require an explicit selection. Right/left hand is still an explicit
-application setting; the diagnostic checks the right hand.
-
-Explicit paths or CAN names remain supported in the example configurations.
-For example, set `robot_arm_dev="/dev/serial/by-id/..."`, `glove_port="/dev/ttyACM2"`,
-or `robot_hand_can="can1"` in `TeleopRealCfg`. Explicit selections bypass USB
-identity filtering. Motion examples still verify serial protocol responses,
-CAN communication and requested camera capture before controller initialization.
-They are useful for unsupported adapters or resolving ambiguity.
-`TeleopRealCfg.enable_camera=False` omits camera discovery and capture checks.
-Passive CAN/camera failures are reported together; serial probes are then skipped
-and listed as unchecked. Messages identify the affected device and next check.
-D1_DEBUG=1 shows the full error context; joint faults are reported separately from missing replies.
-
-Run the discovery regression tests (no hardware access):
-
-```bash
-python -m unittest discover -s tests -v
-```
+The check does not command motion. Opening a serial port may reset its
+controller; CAN must already be configured for this check. See the following
+section for device permissions and CAN setup.
 
 ---
 
@@ -453,21 +387,23 @@ requires the optional Isaac Gym setup and optional hand retargeting setup above.
 python 10_rock_paper_scissors_real.py
 ```
 
-Real hardware. This opens the USB stereo RGB camera, detects the operator's
-right hand with MediaPipe, classifies rock, paper, or scissors, and commands
-the real right DexHand to play the winning gesture. It also moves the head +
-arm to a game-ready pose at startup and can use different head + arm postures
-for each robot gesture. Keep the emergency stop button within reach and make
-sure `/dev/ttyACM0` and `can0` are ready before running it.
+Show rock, paper, or scissors with your right hand. The robot responds to your
+gesture and shows a thumbs-up when idle. Show a new gesture to continue; press
+`q` to exit. This example moves the physical robot, so keep the emergency stop
+within reach.
 
-Useful tuning switches are near the top of `10_rock_paper_scissors_real.py`:
+### 6.11 Autonomous Handshake
 
-- `RpsArmCfg.enabled`: enable or disable the per-gesture head + arm postures.
-- `IdleCfg.enabled`: enable or disable the optional idle dance / thumbs-up
-  behavior when no active rock-paper-scissors gesture is detected. It is
-  disabled by default.
-- `RpsCfg`: tune classification thresholds and stable-frame counts if the
-  camera or hand pose causes frequent `unknown` results.
+```bash
+python 11_handshake_live/main.py --camera-test
+python 11_handshake_live/main.py
+```
+
+Use the camera preview first to check the stereo image and depth. The second
+command operates the physical head, arm and right hand. Keep the emergency
+stop within reach and allow enough space around the robot. Press `q` to exit.
+The bundled stereo calibration must match the camera; use `--calibration PATH`
+to select its calibration file when needed.
 
 ---
 

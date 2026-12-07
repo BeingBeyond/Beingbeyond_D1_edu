@@ -268,6 +268,11 @@ def solve_ik_safe(
 
 
 
+# Head + arm profile: two head joints followed by six arm joints.
+HEAD_ARM_SPEED_DEG_S = [60.0] * 8
+HEAD_ARM_ACCEL_DEG_S2 = [60.0] * 8
+
+
 def main() -> int:
     print("\033[91m警告：请始终保持实体急停按钮可触及 / WARNING: Always keep the physical emergency stop button within reach.\033[0m")
     print("\033[91m         运动异常时立即按下急停 / Press it immediately if the robot motion looks unsafe.\033[0m\n")
@@ -294,6 +299,9 @@ def main() -> int:
             hand_baud=1_000_000,
             vision_device=vision_device,
         ) as robot:
+            print(f"[Profile] Head/arm speed (deg/s): {HEAD_ARM_SPEED_DEG_S}; acceleration (deg/s²): {HEAD_ARM_ACCEL_DEG_S2}")
+            with device_operation("head_arm", robot.devices["head_arm"], "set_profile"):
+                robot.head_arm.set_profile(deg_list_to_rad(HEAD_ARM_SPEED_DEG_S), deg_list_to_rad(HEAD_ARM_ACCEL_DEG_S2))
 
             q_init_deg = [
                 0.0, 0.0,

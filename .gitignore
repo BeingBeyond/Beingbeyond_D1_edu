@@ -80,3 +80,6 @@ venv.bak/
 # Local agent/editor metadata
 .agents/
 .codex/
+
+# Local development tests are kept outside the customer repository.
+/tests/

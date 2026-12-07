@@ -2,6 +2,7 @@
 # Python: 3.8 is recommended for Isaac Gym compatibility and the cp38 SDK wheel.
 
 numpy>=1.23,<2.0
+scipy>=1.9
 pyserial>=3.5,<4
 python-can>=4.3,<5
 pin>=2.7,<3.0
