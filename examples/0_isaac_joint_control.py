@@ -2,8 +2,8 @@
 Example 0: Isaac Gym joint control.
 
 This script loads the D1 EDU URDF in Isaac Gym and opens a separate Tkinter
-panel with one slider per DOF. Moving a slider updates the corresponding
-Isaac Gym DOF position target in real time.
+panel with one slider per DOF. Mimic sliders are read-only and follow their
+source joints according to the URDF multiplier and offset.
 
 Use this simulation example before running the real robot to learn the D1 joint
 names, order, ranges, and positive motion directions.
@@ -27,6 +27,7 @@ import os
 import random
 import time
 import tkinter as tk
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from multiprocessing import Array, Event, Process
 from typing import List, Sequence, Tuple
@@ -234,6 +235,7 @@ def slider_panel_worker(
     randomize_event,
     center_event,
     cfg: SliderCfg,
+    all_names, all_lower, all_upper, active, mimic_rules,
 ) -> None:
     lower = np.asarray(lower_list, dtype=np.float64)
     upper = np.asarray(upper_list, dtype=np.float64)
@@ -241,6 +243,7 @@ def slider_panel_worker(
 
     root = tk.Tk()
     root.title("D1 Isaac Gym Joint Control")
+    root.option_add("*Font", "TkDefaultFont 13")
     root.geometry(f"{cfg.width}x{cfg.height}")
 
     top = tk.Frame(root)
@@ -281,28 +284,37 @@ def slider_panel_worker(
         value_vars[idx].set(f"{current[idx]: .3f}")
         write_shared(shared_targets, current)
 
-    for idx, name in enumerate(joint_names):
+    active_lookup = {joint_index: i for i, joint_index in enumerate(active)}
+    mimic_vars = {}
+
+    for joint_index, name in enumerate(all_names):
+        idx = active_lookup.get(joint_index)
         row = tk.Frame(scroll_frame)
         row.pack(fill=tk.X, padx=8, pady=4)
 
         label = tk.Label(row, text=name, width=28, anchor="w")
         label.pack(side=tk.LEFT)
 
-        var = tk.DoubleVar(value=float(current[idx]))
-        value_var = tk.StringVar(value=f"{current[idx]: .3f}")
-        slider_vars.append(var)
-        value_vars.append(value_var)
+        initial_all = expand_targets(current, active, mimic_rules, len(all_names))
+        var = tk.DoubleVar(value=float(initial_all[joint_index]))
+        value_var = tk.StringVar(value=f"{initial_all[joint_index]: .3f}")
+        if idx is not None:
+            slider_vars.append(var)
+            value_vars.append(value_var)
+        else:
+            mimic_vars[joint_index] = (var, value_var)
 
         slider = tk.Scale(
             row,
-            from_=float(lower[idx]),
-            to=float(upper[idx]),
+            from_=float(all_lower[joint_index]),
+            to=float(all_upper[joint_index]),
             resolution=cfg.value_resolution,
             orient=tk.HORIZONTAL,
             length=cfg.slider_length,
             variable=var,
             showvalue=False,
-            command=lambda value, i=idx: on_slider(i, value),
+            command=(lambda value, i=idx: on_slider(i, value)) if idx is not None else None,
+            state=tk.NORMAL if idx is not None else tk.DISABLED,
         )
         slider.pack(side=tk.LEFT, padx=5)
 
@@ -310,6 +322,10 @@ def slider_panel_worker(
         value_label.pack(side=tk.LEFT)
 
     def poll_events() -> None:
+        expanded = expand_targets(current, active, mimic_rules, len(all_names))
+        for index, (var, value_var) in mimic_vars.items():
+            var.set(float(expanded[index]))
+            value_var.set(f"{expanded[index]: .3f}")
         if stop_event.is_set():
             root.destroy()
             return
@@ -329,6 +345,55 @@ def slider_panel_worker(
     write_shared(shared_targets, current)
     root.after(50, poll_events)
     root.mainloop()
+
+
+def mimic_mapping(urdf_path, joint_names, lower, upper):
+    """Return independent indices and ordered mimic rules, respecting limits."""
+    indices = {name: i for i, name in enumerate(joint_names)}
+    rules = {}
+    for joint in ET.parse(urdf_path).getroot().findall("joint"):
+        mimic = joint.find("mimic")
+        if mimic is None or joint.get("name") not in indices:
+            continue
+        name, source = joint.get("name"), mimic.get("joint")
+        if source not in indices:
+            raise ValueError(f"Mimic joint {name} references missing DOF {source}")
+        rules[indices[name]] = (indices[source], float(mimic.get("multiplier", "1")),
+                                float(mimic.get("offset", "0")))
+    ordered = []
+    visiting = set()
+    def visit(index):
+        if index in visiting:
+            raise ValueError("Cyclic URDF mimic joint relationship")
+        if index in rules and index not in [rule[0] for rule in ordered]:
+            visiting.add(index)
+            source, multiplier, offset = rules[index]
+            visit(source)
+            visiting.remove(index)
+            ordered.append((index, source, multiplier, offset))
+    for index in rules:
+        visit(index)
+    # Propagate dependent limits back through the chain.
+    for index, source, multiplier, offset in reversed(ordered):
+        if multiplier == 0:
+            if not lower[index] <= offset <= upper[index]:
+                raise ValueError("Mimic offset outside joint limits")
+            continue
+        bounds = sorted(((lower[index] - offset) / multiplier,
+                         (upper[index] - offset) / multiplier))
+        lower[source] = max(lower[source], bounds[0])
+        upper[source] = min(upper[source], bounds[1])
+        if lower[source] > upper[source]:
+            raise ValueError("Incompatible mimic joint limits")
+    return [i for i in range(len(joint_names)) if i not in rules], ordered
+
+
+def expand_targets(values, active, rules, count):
+    targets = np.zeros(count, dtype=np.float64)
+    targets[active] = values
+    for index, source, multiplier, offset in rules:
+        targets[index] = targets[source] * multiplier + offset
+    return targets
 
 
 def main() -> None:
@@ -354,9 +419,11 @@ def main() -> None:
 
     joint_names = list(gym.get_actor_dof_names(env, actor))
     lower, upper = sanitize_limits(dof_props["lower"], dof_props["upper"], slider_cfg)
-    initial = center_values(lower, upper)
+    active, mimic_rules = mimic_mapping(urdf_path, joint_names, lower, upper)
+    active_lower, active_upper = lower[active], upper[active]
+    initial = center_values(active_lower, active_upper)
 
-    targets[:] = initial.astype(np.float32)
+    targets[:] = expand_targets(initial, active, mimic_rules, len(joint_names)).astype(np.float32)
     dof_states["pos"][:] = targets
     dof_states["vel"][:] = 0.0
     gym.set_actor_dof_position_targets(env, actor, targets)
@@ -364,7 +431,7 @@ def main() -> None:
 
     print(f"DOF count: {len(joint_names)}")
     for i, name in enumerate(joint_names):
-        print(f"{i:02d}: {name:32s} [{lower[i]: .3f}, {upper[i]: .3f}] init={initial[i]: .3f}")
+        print(f"{i:02d}: {name:32s} [{lower[i]: .3f}, {upper[i]: .3f}] init={targets[i]: .3f}")
 
     shared_targets = Array("d", initial.tolist(), lock=True)
     stop_event = Event()
@@ -373,21 +440,22 @@ def main() -> None:
     panel = Process(
         target=slider_panel_worker,
         args=(
-            joint_names,
-            lower.tolist(),
-            upper.tolist(),
+            [joint_names[i] for i in active],
+            active_lower.tolist(),
+            active_upper.tolist(),
             initial.tolist(),
             shared_targets,
             stop_event,
             randomize_event,
             center_event,
             slider_cfg,
+            joint_names, lower.tolist(), upper.tolist(), active, mimic_rules,
         ),
         daemon=True,
     )
     panel.start()
 
-    last_targets = targets.astype(np.float64)
+    last_targets = initial.copy()
     tmp_targets = np.zeros_like(last_targets)
 
     print("Joint control is running.")
@@ -399,17 +467,13 @@ def main() -> None:
                 if evt.value <= 0:
                     continue
                 if evt.action == "center":
-                    center = center_values(lower, upper)
-                    write_shared(shared_targets, center)
                     center_event.set()
                 elif evt.action == "randomize":
-                    rand = random_values(lower, upper)
-                    write_shared(shared_targets, rand)
                     randomize_event.set()
 
             read_shared(shared_targets, tmp_targets)
             if not np.allclose(tmp_targets, last_targets, atol=1e-6):
-                targets[:] = tmp_targets.astype(np.float32)
+                targets[:] = expand_targets(tmp_targets, active, mimic_rules, len(joint_names)).astype(np.float32)
                 gym.set_actor_dof_position_targets(env, actor, targets)
                 last_targets[:] = tmp_targets
 
