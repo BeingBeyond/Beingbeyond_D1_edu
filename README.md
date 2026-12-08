@@ -405,6 +405,12 @@ stop within reach and allow enough space around the robot. Press `q` to exit.
 The bundled stereo calibration must match the camera; use `--calibration PATH`
 to select its calibration file when needed.
 
+After closing the hand, the controller plans three vertical cycles at a nominal
+1 Hz from the measured grip pose. The available travel depends on that pose,
+joint limits, and the speed and acceleration profile. A gradual upward offset
+compensates for measured downward tracking error. The hand opens after the
+last trajectory command and the arm returns home.
+
 ---
 
 ## 7. Troubleshooting

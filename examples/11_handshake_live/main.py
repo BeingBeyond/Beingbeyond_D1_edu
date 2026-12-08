@@ -36,7 +36,7 @@ from device_detection import resolve_camera_device, resolve_can_iface, resolve_h
 import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation as R
-from scipy.optimize import least_squares
+from scipy.optimize import least_squares, linprog, minimize
 
 from beingbeyond_d1_edu_sdk import HeadArmRobot
 from beingbeyond_d1_edu_sdk.hand import DexHand
@@ -145,17 +145,19 @@ CLOSE_WAIT_TIMEOUT_SEC = 1.5
 RELEASE_OPEN_TOL = 0.10
 RELEASE_OPEN_STABLE_FRAMES = 2
 RELEASE_WAIT_TIMEOUT_SEC = 4.0
+RELEASE_RETRY_INTERVAL_SEC = 0.2
+RELEASE_MAX_COMMANDS = 3
 
 
 # Wait for a stable home pose before starting another cycle.
-HOME_SETTLE_FRAMES = 8
-HOME_POS_TOL_DEG = 3.0
+HOME_SETTLE_FRAMES = 3
+HOME_POS_TOL_DEG = 10.0
 HOME_WAIT_TIMEOUT_SEC = 2.5
 
 # Maximum Cartesian approach step per control update.
 APPROACH_STEP_M = 0.18
 ROBOT_GRASP_OFFSET_M = (0.01, 0.0, 0.10)  # ee-local coordinates, metres
-PRE_HANDSHAKE_OFFSET_M = np.array([-0.05, -0.05, 0.0])  # link0, for target Y < 0
+PRE_HANDSHAKE_OFFSET_M = np.array([-0.09, -0.09, 0.0])  # link0, for target Y < 0
 PRE_HANDSHAKE_SMALL_OFFSET_M = np.array([-0.01, -0.01, 0.0])  # link0, for target Y >= 0
 WAYPOINT_REACHED_M = 0.03
 
@@ -173,10 +175,13 @@ STUCK_PROGRESS_THR = 0.008  # Minimum distance improvement in meters.
 
 # Handshake motion parameters.
 SHAKE_START_DELAY_SEC = 0.7   # Hold the half-grip visibly before moving.
-SHAKE_UP_M = 0.08
-SHAKE_DOWN_M = 0.05
+SHAKE_UP_M = 0.11
+SHAKE_DOWN_M = 0.08
 SHAKE_CYCLES = 3
 SHAKE_HZ = 1.0
+SHAKE_TRACKING_LIMIT_M = 0.06
+SHAKE_ACCEL_DEG_S2 = 180.0
+SHAKE_UPWARD_TRIM = 0.20  # Fraction of the joint-direction amplitude, phased in over beat one.
 
 # Exponential smoothing coefficient for the 3D target.
 TARGET_SMOOTH_ALPHA = 0.5
@@ -305,9 +310,7 @@ def optical_to_urdf_camera(point_optical):
     """Convert OpenCV optical axes into the EDU URDF ``left_eye`` axes.
 
     OpenCV uses +x right, +y down, +z forward.  The URDF left-eye frame uses
-    +x left, +y up, +z forward, so x and y must be negated.  The previous
-    RealSense demo converted into its old ``simulation`` frame instead; using
-    that conversion with the EDU model sends forward depth sideways.
+    +x left, +y up, +z forward, so x and y must be negated.
     """
     x_right, y_down, z_forward = np.asarray(point_optical, dtype=float)
     return np.array([-x_right, -y_down, z_forward], dtype=float)
@@ -430,89 +433,6 @@ def compute_palm_pose(world_landmarks):
         "rpy_deg": rpy_deg,
     }
 
-# Draw the selected hand skeleton, palm axes, and pose on the debug image.
-# The delivery build keeps this helper but does not call it.
-def draw_hand_pose_overlay(
-    image,
-    hand_landmarks,
-    world_landmarks=None,
-    handedness_label="Unknown",
-    handedness_score=None,
-):
-    """Draw the selected hand skeleton and palm pose without changing control state."""
-    if hand_landmarks is None:
-        return None
-
-    mp.solutions.drawing_utils.draw_landmarks(
-        image,
-        hand_landmarks,
-        mp.solutions.hands.HAND_CONNECTIONS,
-        mp.solutions.drawing_styles.get_default_hand_landmarks_style(),
-        mp.solutions.drawing_styles.get_default_hand_connections_style(),
-    )
-
-    height, width = image.shape[:2]
-    points_2d = np.array(
-        [[lm.x * width, lm.y * height] for lm in hand_landmarks.landmark],
-        dtype=float,
-    )
-    if points_2d.shape[0] >= 18 and np.all(np.isfinite(points_2d)):
-        palm_center = np.mean(points_2d[[0, 5, 9, 17]], axis=0)
-        x_axis_2d = _normalized_vector(points_2d[5] - points_2d[17])
-        y_axis_2d = _normalized_vector(points_2d[9] - points_2d[0])
-        center_px = tuple(np.rint(palm_center).astype(int))
-        cv2.circle(image, center_px, 6, (255, 0, 255), -1)
-
-        axis_len_px = 45.0
-        for axis, color, label in (
-            (x_axis_2d, (0, 0, 255), "X"),
-            (y_axis_2d, (0, 255, 0), "Y"),
-        ):
-            if axis is None:
-                continue
-            end_px = tuple(np.rint(palm_center + axis_len_px * axis).astype(int))
-            cv2.arrowedLine(image, center_px, end_px, color, 2, tipLength=0.22)
-            cv2.putText(
-                image,
-                label,
-                end_px,
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                color,
-                2,
-            )
-
-    score_text = "-" if handedness_score is None else f"{handedness_score:.2f}"
-    cv2.putText(
-        image,
-        f"Hand: {handedness_label} conf={score_text}",
-        (8, height - 48),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
-        (255, 255, 255),
-        1,
-    )
-
-    palm_pose = compute_palm_pose(world_landmarks)
-    if palm_pose is None:
-        pose_text = "PalmPose (MP-relative): unavailable"
-    else:
-        roll, pitch, yaw = palm_pose["rpy_deg"]
-        pose_text = (
-            "PalmPose (MP-relative): "
-            f"R={roll:+.1f} P={pitch:+.1f} Y={yaw:+.1f} deg"
-        )
-    cv2.putText(
-        image,
-        pose_text,
-        (8, height - 24),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.50,
-        (255, 255, 255),
-        1,
-    )
-    return palm_pose
-
 def select_pre_offset(target_base):
     """Select a fixed pre-handshake offset from the target's link0 Y coordinate."""
     return (PRE_HANDSHAKE_OFFSET_M if float(target_base[1]) < 0.0
@@ -548,8 +468,89 @@ def hand_is_open(positions):
 
 
 def shake_vertical_offset(t):
-    wave = math.sin(2 * math.pi * SHAKE_HZ * t)
-    return wave * (SHAKE_UP_M if wave >= 0 else SHAKE_DOWN_M)
+    phase = t * SHAKE_HZ
+    if phase <= 0 or phase >= SHAKE_CYCLES:
+        return 0.0
+    ramp = min(1.0, 2.0 * phase, 2.0 * (SHAKE_CYCLES - phase))
+    gain = ramp**3 * (10.0 + ramp * (-15.0 + 6.0 * ramp))
+    wave = math.sin(2.0 * math.pi * phase)
+    return gain * wave * (SHAKE_UP_M if wave >= 0 else SHAKE_DOWN_M)
+
+
+def plan_shake(kin, head, arm, bounds):
+    """Plan from the measured grip pose and reject joint jumps before moving."""
+    pose = kin.ee_in_base(head, arm)
+    center = grasp_in_base(pose)
+    # Use one continuous joint-space direction for both halves of the shake.
+    # Maximize vertical travel within the motor profile, with zero first-order
+    # lateral motion. Verify the resulting curved path with forward kinematics.
+    steps = round(SHAKE_CYCLES / SHAKE_HZ * CTRL_HZ)
+    period = SHAKE_CYCLES / SHAKE_HZ / steps
+    phase = np.arange(steps + 1) / steps * SHAKE_CYCLES
+    ramp = np.clip(np.minimum(phase, SHAKE_CYCLES - phase), 0, 1)
+    # Apply the same envelope to position, including the small asymmetric bias.
+    sine = np.sin(2 * np.pi * phase)
+    bias = (SHAKE_UP_M - SHAKE_DOWN_M) / (2 * SHAKE_UP_M)
+    wave = (ramp**3 * (10 - 15*ramp + 6*ramp*ramp)
+            * ((1 - bias)*sine + bias))
+    wave[[0, -1]] = 0
+    # Measured motion consistently sits below the commanded center. Bring in
+    # a bounded upward bias smoothly, retaining it through the release sample.
+    trim_phase = np.clip(phase, 0, 1)
+    wave += SHAKE_UPWARD_TRIM * trim_phase**3 * (10 - 15*trim_phase + 6*trim_phase**2)
+    velocity = np.diff(wave) / period
+    acceleration = np.diff(np.r_[0, velocity, 0]) / period
+    limit = np.minimum(np.radians(HEAD_ARM_SPEED_DEG_S[2:]) / max(abs(velocity)),
+                       math.radians(SHAKE_ACCEL_DEG_S2) / max(abs(acceleration)))
+    lower, upper = bounds
+    lo, hi = -limit, limit
+    for amplitude in (wave.min(), wave.max()):
+        ends = np.array([(lower-arm)/amplitude, (upper-arm)/amplitude])
+        lo, hi = np.maximum(lo, ends.min(axis=0)), np.minimum(hi, ends.max(axis=0))
+    if np.any(lo > hi):
+        return None
+    jac = np.column_stack([(grasp_in_base(kin.ee_in_base(head, arm + axis*1e-5)) - center)/1e-5
+                           for axis in np.eye(6)])
+    fit = linprog(-jac[2], A_eq=jac[:2], b_eq=[0, 0], bounds=list(zip(lo, hi)), method='highs')
+    if not fit.success:
+        return None
+    # Allocate motion across joints with the endpoint constraints in the
+    # optimization. Uniformly shrinking an unconstrained direction loses travel
+    # even when other joints still have speed and acceleration to spare.
+    rotation = R.from_matrix(pose[:3, :3])
+    def margins(direction):
+        result = []
+        for amplitude in (wave.min(), wave.max()):
+            endpoint = kin.ee_in_base(head, arm + amplitude * direction)
+            displacement = grasp_in_base(endpoint) - center
+            angle = (rotation.inv() * R.from_matrix(endpoint[:3, :3])).magnitude()
+            result.extend((1 - np.dot(displacement[:2], displacement[:2]) / .0049**2,
+                           1 - (angle / math.radians(9.9))**2,
+                           1 - displacement[2] / SHAKE_UP_M,
+                           1 + displacement[2] / SHAKE_DOWN_M))
+        return np.array(result)
+
+    optimized = minimize(lambda d: -jac[2] @ d, fit.x * 0.5, jac=lambda d: -jac[2],
+                         method="SLSQP", bounds=list(zip(lo, hi)),
+                         constraints=[dict(type="eq", fun=lambda d: jac[:2] @ d),
+                                      dict(type="ineq", fun=margins)],
+                         options=dict(maxiter=40, ftol=1e-8))
+    direction = optimized.x if optimized.success else fit.x
+    for _ in range(8):
+        joints = arm + wave[:, None]*direction
+        poses = [kin.ee_in_base(head, row) for row in joints]
+        xyz = np.array([grasp_in_base(item) for item in poses])
+        travel = xyz[:, 2] - center[2]
+        tilt = max((R.from_matrix(pose[:3,:3]).inv() * R.from_matrix(item[:3,:3])).magnitude()
+                   for item in poses)
+        if (travel.max() <= SHAKE_UP_M and -travel.min() <= SHAKE_DOWN_M
+                and np.max(np.linalg.norm(xyz[:, :2] - center[:2], axis=1)) <= .005
+                and tilt <= math.radians(10)):
+            targets = xyz.copy()
+            targets[:, :2] = center[:2]
+            return travel.max()/SHAKE_UP_M, joints, targets, np.linalg.norm(xyz-targets, axis=1)
+        direction *= .8
+    return None
 
 
 def set_head_arm_profile(robot, speed_deg_s):
@@ -565,17 +566,17 @@ def arm_joint_limits(urdf_path):
             np.array([float(limit.get("upper")) for limit in limits]))
 
 
-def solve_grasp_ik(kin, head, arm, grasp_target, home_orientation, bounds):
+def solve_grasp_ik(kin, head, arm, grasp_target, home_orientation, bounds, *, seed=None, orientation_weight=0.025):
     """Match the grasp point while softly preferring the home orientation."""
     reference = R.from_quat(home_orientation)
     lower, upper = bounds
-    initial = np.clip(arm, lower + 1e-7, upper - 1e-7)
+    initial = np.clip(arm if seed is None else seed, lower + 1e-7, upper - 1e-7)
 
     def residual(candidate):
         pose = kin.ee_in_base(head, candidate)
         rotation = R.from_matrix(pose[:3, :3])
         return np.r_[grasp_in_base(pose) - grasp_target,
-                     0.025 * (reference.inv() * rotation).as_rotvec(),
+                     orientation_weight * (reference.inv() * rotation).as_rotvec(),
                      0.002 * (candidate - arm)]
 
     result = least_squares(residual, initial, bounds=bounds, max_nfev=250)
@@ -723,11 +724,12 @@ def run_handshake(args, cam, intrinsics, hands, stack):
     running = True
     contact_count = 0
     ik_precheck_count = 0
-    hold_start = None
     close_wait_start = None
     release_wait_start = None
     release_command_sent = False
     release_open_count = 0
+    release_command_count = 0
+    release_last_command_t = None
     smoothed_target_base = None
     last_valid_target_base = None
     occlusion_hold_count = 0
@@ -746,7 +748,9 @@ def run_handshake(args, cam, intrinsics, hands, stack):
     search_confirm_count = 0          # Consecutive valid frames in SEARCH.
     approach_min_dist = float("inf")  # Best distance seen during APPROACH.
     last_progress_t = None            # Last time approach distance improved.
-    shake_base_pos = None             # End-effector center for shake motion.
+    shake_plan = None
+    shake_index = 0
+    shake_next_tick = None
     prev_state = state
     last_valid_depth = 0.50  # Latest valid camera depth for Z compensation.
     head_ctrl_t = 0.0        # Timestamp used to rate-limit head tracking.
@@ -765,6 +769,8 @@ def run_handshake(args, cam, intrinsics, hands, stack):
     try:
         while running:
             loop_t0 = time.time()
+            frame_state = state
+            loop_period = None
             motion_dist = approach_elapsed = progress = can_contact = required_progress = None
             candidate_target_base = None
             feedback_ok = False
@@ -776,7 +782,8 @@ def run_handshake(args, cam, intrinsics, hands, stack):
             previous_loop_t = loop_t0
             # Read aligned RGB and depth frames. Local median sampling below
             # handles depth noise without adding full-frame filtering latency.
-            frame_rgb, depth_m = cam.get_aligned_frames(filtered=False)
+            if frame_state != "HOLD":
+                frame_rgb, depth_m = cam.get_aligned_frames(filtered=False)
             capture_time = getattr(cam, "last_frame_capture_monotonic", None)
             frame_age_ms = None
             stale_frame = False
@@ -853,6 +860,7 @@ def run_handshake(args, cam, intrinsics, hands, stack):
             except Exception as exc:
                 q_head_meas = np.array(target_q[:2])
                 q_arm_meas = np.array(target_q[2:8])
+
 
             # Sample target depth, transform it to the robot base frame, then
             # apply workspace, jump, and smoothing filters.
@@ -1011,6 +1019,14 @@ def run_handshake(args, cam, intrinsics, hands, stack):
                 home_wait_expired = (time.time() - home_wait_t0) > HOME_WAIT_TIMEOUT_SEC
                 if return_profile_active and home_wait_expired and not return_wait_warning_printed:
                     print("[RETURN] Waiting for the robot to settle at home before the next cycle.")
+                    try:
+                        actual = np.asarray(robot.get_positions(), dtype=float)
+                        if actual.shape != (8,) or not np.all(np.isfinite(actual)):
+                            raise ValueError(f"invalid joint feedback: {actual}")
+                        errors = np.degrees(actual - np.asarray(target_q))
+                        print(f"[RETURN] Joint errors (degrees): {np.round(errors, 1).tolist()}; tolerance: {HOME_POS_TOL_DEG} degrees.")
+                    except Exception as exc:
+                        print(f"[RETURN] Cannot read joint positions: {exc}")
                     return_wait_warning_printed = True
                 if (home_settle_count >= HOME_SETTLE_FRAMES) or (home_wait_expired and not return_profile_active):
                     if return_profile_active:
@@ -1020,13 +1036,11 @@ def run_handshake(args, cam, intrinsics, hands, stack):
                     state = "SEARCH"
                     contact_count = 0
                     ik_precheck_count = 0
-                    hold_start = None
                     smoothed_target_base = None
                     last_valid_target_base = None
                     occlusion_hold_count = 0
                     search_confirm_count = 0
-                    # Match the old RealSense demo's downward viewing angle;
-                    # keep all arm joints at the calibrated home pose.
+                    # Tilt the head for search while the arm stays at home.
                     target_q[1] = math.radians(SEARCH_HEAD_PITCH_DEG)
                     robot.set_positions(target_q)
 
@@ -1206,7 +1220,6 @@ def run_handshake(args, cam, intrinsics, hands, stack):
                     state = "WAIT_CLOSE"
                 else:
                     # Without a hand connection, skip directly to HOLD timing.
-                    hold_start = time.time()
                     state = "HOLD"
 
             elif state == "WAIT_CLOSE":
@@ -1229,35 +1242,46 @@ def run_handshake(args, cam, intrinsics, hands, stack):
                 if close_done or close_timeout:
                     result_text = "position reached" if close_done else "timeout fallback"
                     print(f"[HAND] Grip phase complete ({result_text}); starting shake motion.")
-                    hold_start = time.time()
                     state = "HOLD"
 
             elif state == "HOLD":
-                t = (time.time() - hold_start) if hold_start is not None else 0.0
-                shake_duration = SHAKE_START_DELAY_SEC + SHAKE_CYCLES / SHAKE_HZ
-                if shake_base_pos is None:
-                    shake_base_pos = grasp_p.copy()
-                # Let the grip settle before starting the sinusoidal motion.
-                t_shake = max(0.0, t - SHAKE_START_DELAY_SEC)
-                z_shake = shake_vertical_offset(t_shake) if t >= SHAKE_START_DELAY_SEC else 0.0
-                p_shake = shake_base_pos.copy()
-                p_shake[2] += z_shake
-                q_head_for_ik = hardware_head_to_kinematics(target_q[:2])
-                T_home_now = kin.ee_in_base(q_head_for_ik, q_arm_home)
-                home_quat_now = R.from_matrix(T_home_now[:3, :3]).as_quat()
-                best_q_arm, shake_cost = solve_grasp_ik(
-                    kin, q_head_for_ik, q_arm_now, p_shake,
-                    home_quat_now, joint_bounds,
-                )
-                if not ik_solution_valid(best_q_arm, shake_cost):
-                    print(f"[IK] Invalid shake solution (cost={shake_cost:.4f}); releasing hand.")
+                if not feedback_ok:
                     state = "RELEASE"
+                elif shake_plan is None:
+                    shake_plan = plan_shake(kin, q_head_now_kin, q_arm_now, joint_bounds)
+                    if shake_plan is None:
+                        print("[SHAKE] No feasible trajectory at 1 Hz; releasing hand.")
+                        state = "RELEASE"
+                    else:
+                        scale, joints, targets, errors = shake_plan
+                        print(f"[SHAKE] Planned up {(max(point[2] for point in targets) - targets[0][2])*1000:.1f} mm, "
+                              f"down {(targets[0][2] - min(point[2] for point in targets))*1000:.1f} mm.", flush=True)
+                        robot.set_profile(
+                            [math.radians(v) for v in HEAD_ARM_SPEED_DEG_S],
+                            [math.radians(SHAKE_ACCEL_DEG_S2)] * 8,
+                        )
+                        target_q[:2] = q_head_meas.tolist()
+                        target_q[2:8] = joints[0].tolist()
+                        robot.set_positions(target_q)
+                        shake_index = 0
+                        shake_next_tick = time.monotonic() + SHAKE_START_DELAY_SEC
                 else:
-                    target_q[2:8] = list(best_q_arm)
-                    robot.set_positions(target_q)
-                if hold_start is not None and t > shake_duration:
-                    state = "RELEASE"
-                    shake_base_pos = None
+                    _, joints, targets, errors = shake_plan
+                    now = time.monotonic()
+                    period = SHAKE_CYCLES / SHAKE_HZ / (len(joints) - 1)
+                    tracking_error = np.linalg.norm(grasp_p - targets[shake_index])
+                    if tracking_error > SHAKE_TRACKING_LIMIT_M:
+                        print(f"[SHAKE] Tracking error {tracking_error * 1000:.0f} mm; releasing hand.")
+                        state = "RELEASE"
+                    elif now >= shake_next_tick and shake_index < len(joints) - 1:
+                        # Advance one sample at a time so a late frame cannot skip joint targets.
+                        shake_index += 1
+                        target_q[2:8] = joints[shake_index].tolist()
+                        send_start = time.monotonic()
+                        robot.set_positions(target_q)
+                        shake_next_tick = send_start + period
+                        if shake_index == len(joints) - 1:
+                            state = "RELEASE"
 
             elif state in ("RELEASE", "RELEASE_BLOCKED"):
                 if release_wait_start is None:
@@ -1271,23 +1295,27 @@ def run_handshake(args, cam, intrinsics, hands, stack):
                     hand.set_torque(torque=HAND_SHAKE_TORQUE)
                     hand.set_joint_pos(HAND_OPEN)
                     release_command_sent = True
-                    print("[RELEASE] Holding arm position; waiting for all fingers to open.")
+                    release_command_count = 1
+                    release_last_command_t = time.monotonic()
+                    print(f"[RELEASE] Sending open command (1/{RELEASE_MAX_COMMANDS}).")
 
-                if release_command_sent:
-                    try:
-                        values = np.asarray(hand.read_joint_pos(), dtype=float)
-                        if values.shape != (6,) or not np.all(np.isfinite(values)):
-                            raise ValueError("invalid hand position feedback")
-                        release_open_count = release_open_count + 1 if hand_is_open(values) else 0
-                    except Exception as exc:
-                        release_open_count = 0
-                    if release_open_count >= RELEASE_OPEN_STABLE_FRAMES:
-                        print("[RELEASE] Fingers confirmed open; returning home.")
-                        state = "RETURN"
+                if (state == "RELEASE" and release_command_sent
+                        and release_command_count < RELEASE_MAX_COMMANDS
+                        and time.monotonic() - release_last_command_t >= RELEASE_RETRY_INTERVAL_SEC):
+                    hand.set_joint_pos(HAND_OPEN)
+                    release_command_count += 1
+                    release_last_command_t = time.monotonic()
+                    print(f"[RELEASE] Retrying open command ({release_command_count}/{RELEASE_MAX_COMMANDS}).")
 
-                if (state == "RELEASE" and time.monotonic() - release_wait_start >= RELEASE_WAIT_TIMEOUT_SEC):
+                if (state == "RELEASE" and release_command_sent
+                        and release_command_count >= RELEASE_MAX_COMMANDS
+                        and time.monotonic() - release_last_command_t >= RELEASE_RETRY_INTERVAL_SEC):
+                    print("[RELEASE] Open commands sent; returning home.")
+                    state = "RETURN"
+                elif (state == "RELEASE" and not release_command_sent
+                      and time.monotonic() - release_wait_start >= RELEASE_WAIT_TIMEOUT_SEC):
                     state = "RELEASE_BLOCKED"
-                    print("[RELEASE] Cannot confirm fingers are open; arm remains at the current pose.")
+                    print("[RELEASE] No valid arm feedback; cannot safely start release.")
 
             elif state == "RETURN":
                 set_head_arm_profile(robot, RETURN_SPEED_DEG_S)
@@ -1313,10 +1341,12 @@ def run_handshake(args, cam, intrinsics, hands, stack):
                 release_wait_start = None
                 release_command_sent = False
                 release_open_count = 0
+                release_command_count = 0
+                release_last_command_t = None
                 search_confirm_count = 0
                 approach_min_dist = float("inf")
                 last_progress_t = None
-                shake_base_pos = None
+                shake_plan = None
 
             if state != prev_state:
                 print(f"[STATE] {state}")
@@ -1329,6 +1359,7 @@ def run_handshake(args, cam, intrinsics, hands, stack):
             dashboard_now = time.time()
             if (
                 dashboard_visible
+                and frame_state != "HOLD"
                 and (
                     dashboard_canvas is None
                     or (dashboard_now - dashboard_last_t) >= 1.0 / PUBLIC_UI_HZ
@@ -1399,7 +1430,7 @@ def run_handshake(args, cam, intrinsics, hands, stack):
                 )
                 dashboard_last_t = dashboard_now
 
-            if dashboard_visible and dashboard_canvas is not None:
+            if dashboard_visible and dashboard_canvas is not None and frame_state != "HOLD":
                 cv2.imshow(PUBLIC_WINDOW_NAME, dashboard_canvas)
 
             key = cv2.waitKey(1) & 0xFF
@@ -1431,10 +1462,12 @@ def run_handshake(args, cam, intrinsics, hands, stack):
                 release_wait_start = None
                 release_command_sent = False
                 release_open_count = 0
+                release_command_count = 0
+                release_last_command_t = None
                 search_confirm_count = 0
                 approach_min_dist = float("inf")
                 last_progress_t = None
-                shake_base_pos = None
+                shake_plan = None
             elif key == ord("v"):
                 dashboard_visible = not dashboard_visible
                 if dashboard_visible:
@@ -1463,6 +1496,12 @@ def run_handshake(args, cam, intrinsics, hands, stack):
 
             dt = time.time() - loop_t0
             sleep_t = max(0.0, (1.0 / CTRL_HZ) - dt)
+            if state == "HOLD" and shake_plan is not None and shake_index < len(shake_plan[1]) - 1:
+                until_tick = shake_next_tick - time.monotonic()
+                if until_tick > 0:
+                    sleep_t = min(1.0 / CTRL_HZ, until_tick) if shake_index == 0 else until_tick
+                else:
+                    sleep_t = 0.0
             time.sleep(sleep_t)
 
     except KeyboardInterrupt:

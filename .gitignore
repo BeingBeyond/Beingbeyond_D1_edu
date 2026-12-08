@@ -83,3 +83,8 @@ venv.bak/
 
 # Local development tests are kept outside the customer repository.
 /tests/
+
+# Local handshake diagnostic captures
+handshake_logs/
+live_*.jsonl
+shake_*.csv
