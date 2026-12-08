@@ -25,12 +25,6 @@ from d1_example_errors import (
 if __name__ == "__main__":
     install_error_hook()
 
-# TEMPORARY diagnostics: remove this block and all diag calls before customer push.
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "private_utils" / "rps_diagnostics"))
-import diagnostics as diag
-
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -185,11 +179,8 @@ def apply_real_hand_gesture_sequence(hand: DexHand, sequence: Tuple[Tuple[np.nda
         if stop_event is not None and stop_event.is_set():
             return
         command = np.clip(qpos, 0.0, 1.0).tolist()
-        diag.record("hand_command_start", qpos=command, delay_s=delay_s)
-        started = time.monotonic()
         with device_operation('hand CAN', can_iface, 'set_joint_pos'):
             hand.set_joint_pos(command)
-        diag.record("hand_command_end", qpos=command, duration_s=time.monotonic()-started)
         if delay_s > 0.0:
             if stop_event is None:
                 time.sleep(delay_s)
@@ -341,7 +332,6 @@ class RpsMotionWorker:
         self.raise_if_failed()
         with self._lock:
             if gesture != self._requested:
-                diag.record("request", gesture=gesture, previous=self._requested)
                 self._requested = gesture
                 self._changed.set()
 
@@ -368,7 +358,6 @@ class RpsMotionWorker:
             self.idle_motion.reset()
             if gesture != self._last_gesture:
                 self._last_gesture = gesture
-                diag.record("motion_start", gesture=gesture)
                 apply_rps_head_arm_posture(
                     self.head_arm, gesture, self.postures, self.arm_cfg,
                     arm_dev=self.devices["head_arm"],
@@ -381,7 +370,6 @@ class RpsMotionWorker:
                 )
                 if not self._changed.is_set():
                     self._last_gesture = gesture
-                diag.record("motion_end", gesture=gesture, interrupted=self._changed.is_set())
                 self._inactive_since = self.clock()
         else:
             if self._last_gesture is not None:
@@ -398,7 +386,6 @@ class RpsMotionWorker:
                 self._update()
                 self._stop.wait(0.01)
         except Exception as exc:
-            diag.record("worker_error", error=repr(exc))
             with self._lock:
                 self._error = exc
             self._stop.set()
@@ -442,8 +429,6 @@ def main() -> None:
 
     retargeting = init_right_hand_retargeting()
     detector = RpsHandDetector()
-    detector.hands = diag.HandsProxy(detector.hands)
-    diag.record("configuration", rps=str(rps_cfg), hand=str(hand_cfg), arm=str(rps_arm_cfg), idle=str(idle_cfg), stereo=str(stereo_cfg))
     finger_indices = infer_finger_indices(retargeting.joint_names)
     robot_gestures = build_real_hand_gesture_sequences(hand_cfg)
     rps_head_arm_postures = build_rps_head_arm_postures()
@@ -514,14 +499,12 @@ def main() -> None:
                 if dt > 0:
                     fps = 0.9 * fps + 0.1 * (1.0 / dt) if fps > 0 else 1.0 / dt
 
-                frame_start = time.monotonic()
                 try:
                     bgr_view = camera.read_view()
                 except RuntimeError as exc:
                     report_error(exc)
                     break
 
-                capture_s = time.monotonic() - frame_start
                 rgb = cv2.cvtColor(bgr_view, cv2.COLOR_BGR2RGB)
                 raw, status = detector.detect(rgb, bgr_view)
 
@@ -537,7 +520,6 @@ def main() -> None:
                 robot_gesture = winning_gesture(human_stable) if raw == human_stable else None
                 if human_stable != previous:
                     print(f"Human: {human_stable} | D1: {robot_gesture or '-'}")
-                diag.record("frame", capture_s=capture_s, elapsed_s=time.monotonic()-frame_start, fps=fps, raw=raw, status=status, stable=human_stable, robot=robot_gesture)
                 motion_worker.request(robot_gesture)
 
                 overlay = draw_overlay(
