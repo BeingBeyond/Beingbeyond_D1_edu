@@ -193,6 +193,26 @@ def build_qpos_map(gym_joint_names, retarget_joint_names) -> np.ndarray:
     return np.array(m, dtype=np.int32)
 
 
+def build_head_arm_qpos_map(gym_joint_names, head_joint_names, arm_joint_names) -> np.ndarray:
+    """Map SDK head+arm order to the actual Isaac Gym DOF order by name."""
+    names = list(head_joint_names) + list(arm_joint_names)
+    if len(set(gym_joint_names)) != len(gym_joint_names) or len(set(names)) != len(names):
+        raise ValueError("Duplicate joint names in the Gym or SDK head/arm model")
+    indices = build_qpos_map(list(gym_joint_names), names)
+    missing = [name for name, index in zip(names, indices) if index < 0]
+    if missing:
+        raise ValueError(f"Isaac Gym model is missing required head/arm joints: {missing}")
+    return indices
+
+
+def apply_head_arm_targets(current_targets, head_arm_qpos_map, q_head, q_arm) -> None:
+    """Update only named head/arm DOFs, preserving all finger targets."""
+    values = np.concatenate((q_head, q_arm))
+    if values.shape != head_arm_qpos_map.shape:
+        raise ValueError("Head/arm angle count does not match the joint mapping")
+    current_targets[head_arm_qpos_map] = values
+
+
 def rotation_angle_error(R_target: np.ndarray, R_curr: np.ndarray) -> float:
     R_diff = R_target @ R_curr.T
     tr = np.trace(R_diff)
@@ -440,16 +460,21 @@ def configure_dofs(gym, env, actor, asset, cfg: DofDriveCfg) -> Tuple[int, np.nd
     gym.set_actor_dof_properties(env, actor, dof_props)
 
     num_dofs = gym.get_asset_dof_count(asset)
-    dof_states = gym.get_actor_dof_states(env, actor, gymapi.STATE_NONE)
+    dof_states = gym.get_actor_dof_states(env, actor, gymapi.STATE_ALL)
     return num_dofs, dof_states
 
 
-def set_initial_targets(gym, env, actor, num_dofs: int, dof_states: np.ndarray, q_init_rad: np.ndarray) -> np.ndarray:
+def set_initial_targets(gym, env, actor, num_dofs: int, dof_states: np.ndarray,
+                        q_init_rad: np.ndarray, head_arm_qpos_map: np.ndarray) -> np.ndarray:
     targets = np.zeros(num_dofs, dtype=np.float32)
-    n = min(len(q_init_rad), num_dofs)
-    targets[:n] = q_init_rad[:n]
+    if q_init_rad.shape != head_arm_qpos_map.shape:
+        raise ValueError("Initial head/arm angle count does not match the joint mapping")
+    targets[head_arm_qpos_map] = q_init_rad
+    # Match example 0: initialize both the simulation state and its drive target.
+    dof_states["pos"][:] = targets
+    dof_states["vel"][:] = 0.0
     gym.set_actor_dof_position_targets(env, actor, targets)
-    gym.set_actor_dof_states(env, actor, dof_states, gymapi.STATE_POS)
+    gym.set_actor_dof_states(env, actor, dof_states, gymapi.STATE_ALL)
     return targets
 
 
@@ -675,8 +700,20 @@ def main() -> None:
     env, actor = create_env_and_actor(gym, sim, asset)
     num_dofs, dof_states = configure_dofs(gym, env, actor, asset, dof_cfg)
 
+    gym_joint_names = list(gym.get_actor_dof_names(env, actor))
+    print(f"Gym Actor Joints: {gym_joint_names}")
+    print(f"Initializing D1 Kinematics with URDF: {asset_cfg.asset_path}")
+    kin = init_kinematics(asset_cfg.asset_path)
+    head_arm_joint_names = list(kin.head_joint_names) + list(kin.arm_joint_names)
+    head_arm_qpos_map = build_head_arm_qpos_map(
+        gym_joint_names, kin.head_joint_names, kin.arm_joint_names,
+    )
+    print("Head/arm DOF map (SDK -> Gym):", dict(zip(head_arm_joint_names, head_arm_qpos_map.tolist())))
+
     q_init_rad = np.array([math.radians(v) for v in ctrl_cfg.q_init_deg], dtype=np.float64)
-    current_targets = set_initial_targets(gym, env, actor, num_dofs, dof_states, q_init_rad)
+    current_targets = set_initial_targets(
+        gym, env, actor, num_dofs, dof_states, q_init_rad, head_arm_qpos_map,
+    )
 
     set_viewer_camera(gym, viewer, viewer_cfg)
 
@@ -686,17 +723,11 @@ def main() -> None:
     if runtime_cfg.visualize_video:
         camera_handle = create_rgb_camera_sensor(gym, env, cam_pos_vec, cam_target_vec, rgb_cfg)
 
-    print(f"Initializing D1 Kinematics with URDF: {asset_cfg.asset_path}")
-    kin = init_kinematics(asset_cfg.asset_path)
-
-    robot_name = RobotName.linkero6
+    robot_name = RobotName.d1hand
     right_retargeting = init_right_hand_retargeting(robot_name)
 
     retarget_joint_names = right_retargeting.joint_names
     print(f"Retargeting Output Joints: {retarget_joint_names}")
-
-    gym_joint_names = gym.get_actor_dof_names(env, actor)
-    print(f"Gym Actor Joints: {gym_joint_names}")
 
     qpos_map = build_qpos_map(gym_joint_names, retarget_joint_names)
     print(f"Qpos Map: {qpos_map}")
@@ -781,8 +812,7 @@ def main() -> None:
                     q_head = q_head_new
                     q_arm = q_arm_new
 
-                    current_targets[0:2] = q_head
-                    current_targets[2:8] = q_arm
+                    apply_head_arm_targets(current_targets, head_arm_qpos_map, q_head, q_arm)
                     gym.set_actor_dof_position_targets(env, actor, current_targets)
 
                 except Exception as e:

@@ -404,6 +404,8 @@ command operates the physical head, arm and right hand. Keep the emergency
 stop within reach and allow enough space around the robot. Press `q` to exit.
 The bundled stereo calibration must match the camera; use `--calibration PATH`
 to select its calibration file when needed.
+To recalibrate your camera and replace the `.npz` file, see
+[Camera calibration / 相机标定](examples/camera_calibration/README_中文.md).
 
 After closing the hand, the controller plans three vertical cycles at a nominal
 1 Hz from the measured grip pose. The available travel depends on that pose,
